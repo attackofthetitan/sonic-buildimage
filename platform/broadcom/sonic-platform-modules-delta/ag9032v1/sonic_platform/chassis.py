@@ -17,11 +17,12 @@ class Chassis(PddfChassis):
     """
     PDDF Platform-specific Chassis class
     """
-    _global_port_pres_dict = {}
+
 
     def __init__(self, pddf_data=None, pddf_plugin_data=None):
         PddfChassis.__init__(self, pddf_data, pddf_plugin_data)
 
+        self._global_port_pres_dict = {}
         self.PORT_START = 1
         self.PORT_END = (self.platform_inventory['num_ports'])
 
@@ -47,6 +48,8 @@ class Chassis(PddfChassis):
         Returns:
             An object derived from SfpBase representing the specified sfp
         """
+        if index < self.PORT_START:
+            return None
         sfp = None
 
         try:
@@ -63,7 +66,7 @@ class Chassis(PddfChassis):
         experienced a change at chassis level
         """
 
-        start_ms = time.time() * 1000
+        start_ms = time.monotonic() * 1000
         port_dict = {}
         change_dict = {}
         change_dict['sfp'] = port_dict
@@ -78,10 +81,10 @@ class Chassis(PddfChassis):
                      self._global_port_pres_dict[port_num] == '1'):
                     self._global_port_pres_dict[port_num] = '0'
                     port_dict[port_num] = '0'
-                if len(port_dict) > 0:
-                    return True, change_dict
+            if port_dict:
+                return True, change_dict
 
             if timeout:
-                now_ms = time.time() * 1000
+                now_ms = time.monotonic() * 1000
                 if now_ms - start_ms >= timeout:
                     return True, change_dict

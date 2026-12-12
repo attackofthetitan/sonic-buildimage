@@ -22,8 +22,7 @@ class SfpUtil(SfpUtilBase):
 
     EEPROM_OFFSET = 50
 
-    _port_to_eeprom_mapping = {}
-    _global_port_pres_dict = {}
+
 
     @property
     def port_start(self):
@@ -50,157 +49,67 @@ class SfpUtil(SfpUtilBase):
                 self._global_port_pres_dict[port_num] = SFP_STATUS_REMOVED
 
     def __init__(self):
+        self._port_to_eeprom_mapping = {}
         eeprom_path = "/sys/class/i2c-adapter/i2c-{0}/{0}-0050/eeprom"
 
         for x in range(self.port_start, self.port_end + 1):
             self._port_to_eeprom_mapping[x] = eeprom_path.format(x + self.EEPROM_OFFSET - 1)
+        self._global_port_pres_dict = {}
         self.init_global_port_presence()
         SfpUtilBase.__init__(self)
 
-    def get_presence(self, port_num):
-        # Check for invalid port_num
-        if port_num < self.port_start or port_num > self.port_end:
-            return False
+    def _path(self, port, attr):
+        return "/sys/bus/i2c/devices/{}-0053/xcvr_{}".format(port + self.EEPROM_OFFSET - 1, attr)
 
-        try:
-            reg_file = open("/sys/bus/i2c/devices/{0}-0053/xcvr_present".format(port_num + self.EEPROM_OFFSET - 1))
-        except IOError as e:
-            print("Error: unable to open file: %s" % str(e))
-            return False
-
-        content = reg_file.readline().rstrip()
-
-        # content is a string containing the hex representation of the register
-        reg_value = int(content, 16)
-
-        # Mask off the bit corresponding to our port
-        mask = (1 << port_num - 1)
-
-        # ModPrsL is active low
-        if reg_value & mask == 0:
-            return True
-
+    def _read_pin(self, port, attr):
+        if self.port_start <= port <= self.port_end:
+            try:
+                with open(self._path(port, attr)) as pin:
+                    return pin.read().strip() == "1"
+            except OSError:
+                pass
         return False
 
+    def _write_pin(self, port, attr, value):
+        if self.port_start <= port <= self.port_end:
+            try:
+                with open(self._path(port, attr), "w") as pin:
+                    pin.write("1" if value else "0")
+                return True
+            except OSError:
+                pass
+        return False
+
+    def get_presence(self, port_num):
+        return self._read_pin(port_num, "present")
+
     def get_low_power_mode(self, port_num):
-        # Check for invalid port_num
-        if port_num < self.port_start or port_num > self.port_end:
-            return False
-
-        try:
-            reg_file = open("/sys/devices/platform/delta-ag9032v1-swpld.0/sfp_lpmode")
-        except IOError as e:
-            print("Error: unable to open file: %s" % str(e))
-
-        content = reg_file.readline().rstrip()
-
-        # content is a string containing the hex representation of the register
-        reg_value = int(content, 16)
-
-        # Mask off the bit corresponding to our port
-        mask = (1 << port_num)
-
-        # LPMode is active high
-        if reg_value & mask == 0:
-            return False
-
-        return True
+        return self._read_pin(port_num, "lpmode")
 
     def set_low_power_mode(self, port_num, lpmode):
-        # Check for invalid port_num
-        if port_num < self.port_start or port_num > self.port_end:
-            return False
-
-        try:
-            reg_file = open("/sys/devices/platform/delta-ag9032v1-swpld.0/sfp_lpmode", "r+")
-        except IOError as e:
-            print("Error: unable to open file: %s" % str(e))
-            return False
-
-        content = reg_file.readline().rstrip()
-
-        # content is a string containing the hex representation of the register
-        reg_value = int(content, 16)
-
-        # Mask off the bit corresponding to our port
-        mask = (1 << port_num)
-
-        # LPMode is active high; set or clear the bit accordingly
-        if lpmode is True:
-            reg_value = reg_value | mask
-        else:
-            reg_value = reg_value & ~mask
-
-        # Convert our register value back to a hex string and write back
-        content = hex(reg_value)
-
-        reg_file.seek(0)
-        reg_file.write(content)
-        reg_file.close()
-
-        return True
+        return self._write_pin(port_num, "lpmode", lpmode)
 
     def reset(self, port_num):
-        QSFP_RESET_REGISTER_DEVICE_FILE = "/sys/devices/platform/delta-ag9032v1-swpld.0/sfp_reset"
-
-        # Check for invalid port_num
-        if port_num < self.port_start or port_num > self.port_end:
+        if not self._write_pin(port_num, "reset", True):
             return False
-
         try:
-            reg_file = open(QSFP_RESET_REGISTER_DEVICE_FILE, "r+")
-        except IOError as e:
-            print("Error: unable to open file: %s" % str(e))
-            return False
+            time.sleep(1)
+        finally:
+            released = self._write_pin(port_num, "reset", False)
+        return released
 
-        content = reg_file.readline().rstrip()
-
-        # File content is a string containing the hex representation of the register
-        reg_value = int(content, 16)
-
-        # Mask off the bit corresponding to our port
-        mask = (1 << port_num)
-
-        # ResetL is active low
-        reg_value = reg_value & ~mask
-
-        # Convert our register value back to a hex string and write back
-        reg_file.seek(0)
-        reg_file.write(hex(reg_value))
-        reg_file.close()
-
-        # Sleep 1 second to allow it to settle
-        time.sleep(1)
-
-        # Flip the bit back high and write back to the register to take port out of reset
-        try:
-            reg_file = open(QSFP_RESET_REGISTER_DEVICE_FILE, "w")
-        except IOError as e:
-            print("Error: unable to open file: %s" % str(e))
-            return False
-
-        reg_value = reg_value | mask
-        reg_file.seek(0)
-        reg_file.write(hex(reg_value))
-        reg_file.close()
-
-        return True
-
-    def get_transceiver_change_event(self):
+    def get_transceiver_change_event(self, timeout=0):
+        if timeout < 0:
+            return False, {}
+        deadline = time.monotonic() + timeout / 1000.0
         while True:
-            port_dict = {}
-            for port_num in range(self.port_start, (self.port_end + 1)):
-                presence = self.get_presence(port_num)
-                if (presence and
-                        self._global_port_pres_dict[port_num] == SFP_STATUS_REMOVED):
-                    self._global_port_pres_dict[port_num] = SFP_STATUS_INSERTED
-                    port_dict[port_num] = SFP_STATUS_INSERTED
-                elif (not presence and
-                        self._global_port_pres_dict[port_num] == SFP_STATUS_INSERTED):
-                    self._global_port_pres_dict[port_num] = SFP_STATUS_REMOVED
-                    port_dict[port_num] = SFP_STATUS_REMOVED
-
-                if len(port_dict) > 0:
-                    return True, port_dict
-
-            time.sleep(0.5)
+            changes = {}
+            for port in range(self.port_start, self.port_end + 1):
+                state = SFP_STATUS_INSERTED if self.get_presence(port) else SFP_STATUS_REMOVED
+                if self._global_port_pres_dict[port] != state:
+                    changes[port] = state
+                    self._global_port_pres_dict[port] = state
+            remaining = deadline - time.monotonic()
+            if changes or (timeout and remaining <= 0):
+                return True, changes
+            time.sleep(min(0.5, remaining) if timeout else 0.5)
