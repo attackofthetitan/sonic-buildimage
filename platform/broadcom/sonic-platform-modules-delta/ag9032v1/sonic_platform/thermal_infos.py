@@ -1,3 +1,5 @@
+import math
+
 from sonic_platform_base.sonic_thermal_control.thermal_info_base import ThermalPolicyInfoBase
 from sonic_platform_base.sonic_thermal_control.thermal_json_object import thermal_json_object
 from sonic_py_common import logger
@@ -30,80 +32,31 @@ SENSOR_THRESHOLDS = {
     },
 }
 
-# just in case
-DEFAULT_THRESHOLDS = {
-    'lower': [0, 39, 36, 41, 46, 55],
-    'upper': [39, 39, 44, 49, 54, 150],
-}
-
 
 @thermal_json_object('fan_info')
 class FanInfo(ThermalPolicyInfoBase):
     INFO_NAME = 'fan_info'
 
     def __init__(self):
-        self._absence_fans = set()
-        self._presence_fans = set()
-        self._absence_fantrays = set()
-        self._presence_fantrays = set()
-        self._all_fans = set()
+        self._all_fans = []
+        self.fault = True
 
     def collect(self, chassis):
+        self.fault = True
         try:
-            for fantray in chassis.get_all_fan_drawers():
-                if fantray.get_presence():
-                    self._presence_fantrays.add(fantray)
-                    self._absence_fantrays.discard(fantray)
-                else:
-                    self._absence_fantrays.add(fantray)
-                    self._presence_fantrays.discard(fantray)
-
-                for fan in fantray.get_all_fans():
-                    self._all_fans.add(fan)
-                    if fan.get_presence():
-                        self._presence_fans.add(fan)
-                        self._absence_fans.discard(fan)
-                    else:
-                        self._absence_fans.add(fan)
-                        self._presence_fans.discard(fan)
-        except Exception as e:
-            sonic_logger.log_warning("FanInfo collect error: {}".format(e))
-
-    def get_absence_fantrays(self):
-        return self._absence_fantrays
-
-    def get_presence_fantrays(self):
-        return self._presence_fantrays
+            drawers = chassis.get_all_fan_drawers()
+            fans = [fan for drawer in drawers for fan in drawer.get_all_fans()]
+            # Keep known fan objects available for emergency writes on enumeration errors.
+            if len(fans) == 10 or not self._all_fans:
+                self._all_fans = fans
+            self.fault = (len(drawers) != 5 or len(fans) != 10 or
+                          any(not d.get_presence() for d in drawers) or
+                          any(not f.get_presence() or not f.get_status() for f in fans))
+        except Exception as exc:
+            sonic_logger.log_warning("Fan collection failed: {}".format(exc))
 
     def get_all_fans(self):
         return self._all_fans
-
-
-@thermal_json_object('psu_info')
-class PsuInfo(ThermalPolicyInfoBase):
-    INFO_NAME = 'psu_info'
-
-    def __init__(self):
-        self._absence_psus = set()
-        self._presence_psus = set()
-
-    def collect(self, chassis):
-        try:
-            for psu in chassis.get_all_psus():
-                if psu.get_presence():
-                    self._presence_psus.add(psu)
-                    self._absence_psus.discard(psu)
-                else:
-                    self._absence_psus.add(psu)
-                    self._presence_psus.discard(psu)
-        except Exception as e:
-            sonic_logger.log_warning("PsuInfo collect error: {}".format(e))
-
-    def get_absence_psus(self):
-        return self._absence_psus
-
-    def get_presence_psus(self):
-        return self._presence_psus
 
 
 @thermal_json_object('thermal_info')
@@ -111,93 +64,59 @@ class ThermalInfo(ThermalPolicyInfoBase):
     INFO_NAME = 'thermal_info'
 
     def __init__(self):
-        self._sensor_levels = {}  # sensor_name -> current level (1-6)
-        self._min_level = 6
-        self._high_shutdown_thermals = set()
+        self._sensor_levels = {}
+        self._min_level = 1
+        self._alarms = set()
 
     def _get_sensor_level(self, name, temp):
-        # find range of temperature and return corresponding level
-        thresholds = SENSOR_THRESHOLDS.get(name, DEFAULT_THRESHOLDS)
-        lower = thresholds['lower']
+        thresholds = SENSOR_THRESHOLDS[name]
         upper = thresholds['upper']
-
-        # Start with previous level if available to avoid unnecessary fan speed changes.
-        prev_level = self._sensor_levels.get(name, 4)
-        # Convert level to index
-        idx = 6 - prev_level
-
-        while True:
-            if lower[idx] <= temp <= upper[idx]:
-                break
-            elif temp > upper[idx]:
-                if idx < 5:
-                    idx += 1
-                else:
-                    break
-            elif temp < lower[idx]:
-                if idx > 0:
-                    idx -= 1
-                else:
-                    break
-            else:
-                break
-
+        lower = thresholds['lower']
+        idx = 6 - self._sensor_levels.get(name, 4)
+        # Keep hysteresis where ranges overlap. In a gap select the hotter
+        # range, including for fractional readings from the TMP75.
+        while idx < 5 and temp > upper[idx]:
+            idx += 1
+        while idx > 0 and temp < lower[idx] and temp <= upper[idx - 1]:
+            idx -= 1
         return 6 - idx
 
     def collect(self, chassis):
+        self._min_level = 1
+        levels = {}
+        alarms = set()
         try:
-            for thermal in chassis.get_all_thermals():
-                name = thermal.get_name()
-                temp = thermal.get_temperature()
-                if temp is None or temp == 'N/A':
+            sensors = chassis.get_all_thermals()
+        except Exception as exc:
+            sonic_logger.log_warning("Thermal enumeration failed: {}".format(exc))
+            return
+        for sensor in sensors:
+            try:
+                name = sensor.get_name()
+                if name not in SENSOR_THRESHOLDS:
                     continue
+                temp = float(sensor.get_temperature())
+                high = float(sensor.get_high_threshold())
+                if not math.isfinite(temp) or not math.isfinite(high):
+                    raise ValueError("non-finite temperature or threshold")
+                levels[name] = self._get_sensor_level(name, temp)
+                if temp >= high:
+                    alarms.add(name)
+                    if name not in self._alarms:
+                        sonic_logger.log_warning("{} at {} C reached high limit {} C, full fans".format(
+                            name, temp, high))
+            except Exception as exc:
+                sonic_logger.log_warning("Thermal read failed: {}".format(exc))
 
-                temp_c = float(temp)
-
-                # Only sensors with defined thresholds participate
-                if name in SENSOR_THRESHOLDS:
-                    level = self._get_sensor_level(name, temp_c)
-                    old_level = self._sensor_levels.get(name, 4)
-                    if level != old_level:
-                        sonic_logger.log_info("Thermal {} temp {:.1f}C level {} -> {}".format(
-                            name, temp_c, old_level, level))
-                    self._sensor_levels[name] = level
-
-                # Check critical threshold for emergency shutdown
-                high_crit = thermal.get_high_critical_threshold()
-                if high_crit is not None and high_crit != 'N/A':
-                    if temp_c > float(high_crit):
-                        if thermal not in self._high_shutdown_thermals:
-                            self._high_shutdown_thermals.add(thermal)
-                            sonic_logger.log_warning("Thermal {} temp {:.1f}C CRITICAL over {}".format(
-                                name, temp_c, high_crit))
-                    elif temp_c < (float(high_crit) - 3):
-                        self._high_shutdown_thermals.discard(thermal)
-        except Exception as e:
-            sonic_logger.log_warning("ThermalInfo collect error: {}".format(e))
-
-        # Minimum level across all sensors
-        if self._sensor_levels:
-            self._min_level = min(self._sensor_levels.values())
-        else:
-            self._min_level = 4
+        missing = SENSOR_THRESHOLDS.keys() - levels.keys()
+        if missing:
+            sonic_logger.log_warning("Missing temperatures, full fans: {}".format(sorted(missing)))
+        for name in self._alarms - alarms - missing:
+            sonic_logger.log_info("{} below high limit".format(name))
+        self._alarms = alarms | (self._alarms & missing)
+        self._sensor_levels = levels
+        if not missing and not alarms:
+            self._min_level = min(levels.values())
 
     def get_min_thermal_level(self):
         return self._min_level
-
-    def is_any_over_high_critical_threshold(self):
-        return len(self._high_shutdown_thermals) > 0
-
-
-@thermal_json_object('chassis_info')
-class ChassisInfo(ThermalPolicyInfoBase):
-    INFO_NAME = 'chassis_info'
-
-    def __init__(self):
-        self._chassis = None
-
-    def collect(self, chassis):
-        self._chassis = chassis
-
-    def get_chassis(self):
-        return self._chassis

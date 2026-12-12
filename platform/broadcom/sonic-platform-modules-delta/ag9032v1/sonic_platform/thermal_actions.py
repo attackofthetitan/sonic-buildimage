@@ -22,21 +22,21 @@ class SetFanSpeedAction(ThermalPolicyActionBase):
 
     @classmethod
     def set_all_fan_speed(cls, thermal_info_dict, speed):
-        from .thermal_infos import FanInfo, PsuInfo
-        speed_int = int(speed)
-        if FanInfo.INFO_NAME in thermal_info_dict and isinstance(thermal_info_dict[FanInfo.INFO_NAME], FanInfo):
-            fan_info = thermal_info_dict[FanInfo.INFO_NAME]
-            for fan in fan_info.get_all_fans():
-                fan.set_speed(speed_int)
-        # Also set PSU fan speed to match, as in the original fancontrol script
-        if PsuInfo.INFO_NAME in thermal_info_dict and isinstance(thermal_info_dict[PsuInfo.INFO_NAME], PsuInfo):
-            psu_info = thermal_info_dict[PsuInfo.INFO_NAME]
-            for psu in psu_info.get_presence_psus():
-                for fan in psu.get_all_fans():
-                    try:
-                        fan.set_speed(speed_int)
-                    except Exception as e:
-                        sonic_logger.log_warning("Failed to set PSU fan speed: {}".format(e))
+        from .thermal_infos import FanInfo
+        # PDDF exposes read-only telemetry for these self-managed PSU fans.
+        fans = thermal_info_dict[FanInfo.INFO_NAME].get_all_fans()
+        failed = False
+        for fan in fans:
+            try:
+                if not fan.set_speed(int(speed)):
+                    failed = True
+            except Exception as exc:
+                failed = True
+                sonic_logger.log_warning("Fan write failed: {}".format(exc))
+        if failed:
+            sonic_logger.log_warning("Fan speed update incomplete")
+            if speed < 100:
+                cls.set_all_fan_speed(thermal_info_dict, 100)
 
 
 @thermal_json_object('fan.all.set_speed')
@@ -44,11 +44,3 @@ class SetAllFanSpeedAction(SetFanSpeedAction):
     def execute(self, thermal_info_dict):
         sonic_logger.log_info("Setting all fan speed to {}%".format(self.speed))
         SetAllFanSpeedAction.set_all_fan_speed(thermal_info_dict, self.speed)
-
-
-@thermal_json_object('switch.shutdown')
-class SwitchPolicyAction(ThermalPolicyActionBase):
-    def execute(self, thermal_info_dict):
-        sonic_logger.log_warning("Critical temperature detected, shutting down system")
-        import subprocess
-        subprocess.call(['shutdown', '-h', 'now'])

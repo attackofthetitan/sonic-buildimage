@@ -1,5 +1,5 @@
 {
-    "skip_fancontrol": false,
+    "skip_fancontrol": true,
     "skip_ledd": true,
     "skip_thermalctld": false,
     "skip_pcied": false,

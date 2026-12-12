@@ -2,35 +2,15 @@
     "interval": "10",
     "thermal_control_algorithm": {
         "run_at_boot_up": "true",
-        "fan_speed_when_suspend": "60"
+        "fan_speed_when_suspend": "100"
     },
     "info_types": [
         {"type": "fan_info"},
-        {"type": "psu_info"},
-        {"type": "thermal_info"},
-        {"type": "chassis_info"}
+        {"type": "thermal_info"}
     ],
     "policies": [
         {
-            "name": "critical temperature shutdown",
-            "conditions": [
-                {"type": "thermal.over.high_critical_threshold"}
-            ],
-            "actions": [
-                {"type": "switch.shutdown"}
-            ]
-        },
-        {
-            "name": "any fan tray missing",
-            "conditions": [
-                {"type": "fantray.any.absence"}
-            ],
-            "actions": [
-                {"type": "fan.all.set_speed", "speed": "100"}
-            ]
-        },
-        {
-            "name": "level 1-2: very hot",
+            "name": "level 1-2 or cooling fault",
             "conditions": [
                 {"type": "thermal.level.at_or_below.2"}
             ],
