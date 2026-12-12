@@ -49,7 +49,7 @@ jobs:
           changed_files=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- "${protected_files[@]}")
           if [[ -n "$changed_files" ]]; then
             # The fork can import upstream's exact files when syncing master.
-            if [[ "$GITHUB_REPOSITORY" == securely1g/sonic-buildimage && "$TARGET_BRANCH" == master ]]; then
+            if [[ "$GITHUB_REPOSITORY" == attackofthetitan/sonic-buildimage && "$TARGET_BRANCH" == master ]]; then
               git fetch --no-tags --depth=1 https://github.com/sonic-net/sonic-buildimage.git refs/heads/master
               upstream=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
               while IFS= read -r path; do
