@@ -55,23 +55,30 @@ fi
 # i2c_new_client_device() returns ERR_PTR (device already exists).
 # mux_parse() ignores this (create_mux_device() returns None) and
 # proceeds to iterate channels -- where buses now already exist.
-modprobe i2c-mux-pca954x 2>/dev/null
-if [ ! -d /sys/bus/i2c/devices/i2c-2 ]; then
-    echo "pre_pddf_init: Pre-creating PCA9547 mux on bus 1"
-    echo pca9547 0x71 > /sys/bus/i2c/devices/i2c-1/new_device 2>/dev/null
-
-    # Wait for MUX child buses to appear (pca954x driver probe creates them)
-    for i in $(seq 1 20); do
-        [ -d /sys/bus/i2c/devices/i2c-2 ] && break
-        sleep 0.5
-    done
-
-    if [ ! -d /sys/bus/i2c/devices/i2c-2 ]; then
-        echo "pre_pddf_init: ERROR - MUX child bus 2 not created"
-        exit 1
-    fi
-    echo "pre_pddf_init: MUX child buses created successfully"
+grep -qi i801 /sys/bus/i2c/devices/i2c-0/name || {
+    echo "pre_pddf_init: expected I801 on bus 0" >&2
+    exit 1
+}
+modprobe i2c-mux-pca954x || exit 1
+mux=/sys/bus/i2c/devices/1-0071
+if [[ ! -d "$mux" ]]; then
+    echo pca9547 0x71 > /sys/bus/i2c/devices/i2c-1/new_device || exit 1
 fi
 
-echo "pre_pddf_init: Bus state OK (i801=0, ismt=1, mux channels=2-9)"
-exit 0
+channels_ready() {
+    local channel bus
+    for channel in {0..7}; do
+        bus=/sys/bus/i2c/devices/i2c-$((channel + 2))
+        [[ "$mux/channel-$channel" -ef "$bus" ]] || return 1
+    done
+}
+
+for i in {1..20}; do
+    if channels_ready; then
+        echo "pre_pddf_init: verified all PCA9547 channels on buses 2-9"
+        exit 0
+    fi
+    sleep 0.5
+done
+echo "pre_pddf_init: missing or misnumbered PCA9547 channels" >&2
+exit 1

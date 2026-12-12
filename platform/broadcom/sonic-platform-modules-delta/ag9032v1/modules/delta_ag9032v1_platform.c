@@ -1879,46 +1879,27 @@ static int cpld_probe(struct platform_device *pdev)
         i2c_put_adapter(parent);
         return PTR_ERR(pdata[system_cpld].client);
     }
-    /*if (!pdata[system_cpld].client) {
-        printk(KERN_WARNING "Fail to create dummy i2c client for addr %d\n", pdata[system_cpld].reg_addr);
-        goto error;
-    }*/
-
     kobj_swpld = &pdev->dev.kobj;
+    ret = -ENOMEM;
     kobj_board = kobject_create_and_add("Board", &pdev->dev.kobj);
-    if (IS_ERR(kobj_board)){
-        //printk(KERN_WARNING "Fail to create directory");
-        dev_err(&pdev->dev, "Failed to create Board kobject\n");
-        goto error;
-    }
+    if (!kobj_board)
+        goto error_client;
 
     kobj_psu = kobject_create_and_add("PSU", &pdev->dev.kobj);
-    if (IS_ERR(kobj_psu)){
-        //printk(KERN_WARNING "Fail to create directory");
-        dev_err(&pdev->dev, "Failed to create PSU kobject\n");
-        goto error;
-    }
+    if (!kobj_psu)
+        goto error_kobj_board;
 
     kobj_hot_swap = kobject_create_and_add("HOT_SWAP", &pdev->dev.kobj);
-    if (IS_ERR(kobj_hot_swap)){
-        //printk(KERN_WARNING "Fail to create directory");
-        dev_err(&pdev->dev, "Failed to create HOT_SWAP kobject\n");
-        goto error;
-    }
+    if (!kobj_hot_swap)
+        goto error_kobj_psu;
 
     kobj_controller_interrupt = kobject_create_and_add("Controller_interrupt", &pdev->dev.kobj);
-    if (IS_ERR(kobj_controller_interrupt)){
-        //printk(KERN_WARNING "Fail to create directory");
-        dev_err(&pdev->dev, "Failed to create Controller_interrupt kobject\n");
-        goto error;
-    }
+    if (!kobj_controller_interrupt)
+        goto error_kobj_hot_swap;
 
     kobj_BCM54616S = kobject_create_and_add("BCM54616S", &pdev->dev.kobj);
-    if (IS_ERR(kobj_BCM54616S)){
-        //printk(KERN_WARNING "Fail to create directory");
-        dev_err(&pdev->dev, "Failed to create BCM54616S kobject\n");
-        goto error;
-    }
+    if (!kobj_BCM54616S)
+        goto error_kobj_controller_interrupt;
 
     ret = sysfs_create_group(kobj_board, &ag9032v1_swpld_attr_grp_board);
     if (ret) {
@@ -1962,15 +1943,20 @@ static int cpld_probe(struct platform_device *pdev)
         goto error;
    }
 
+    i2c_put_adapter(parent);
     return 0;
 
 error:
-    kobject_put(kobj_swpld);
-    kobject_put(kobj_board);
-    kobject_put(kobj_psu);
-    kobject_put(kobj_hot_swap);
-    kobject_put(kobj_controller_interrupt);
     kobject_put(kobj_BCM54616S);
+error_kobj_controller_interrupt:
+    kobject_put(kobj_controller_interrupt);
+error_kobj_hot_swap:
+    kobject_put(kobj_hot_swap);
+error_kobj_psu:
+    kobject_put(kobj_psu);
+error_kobj_board:
+    kobject_put(kobj_board);
+error_client:
     i2c_unregister_device(pdata[system_cpld].client);
     i2c_put_adapter(parent);
 
@@ -1983,28 +1969,15 @@ static void cpld_remove(struct platform_device *pdev)
 static int cpld_remove(struct platform_device *pdev)
 #endif
 {
-    struct i2c_adapter *parent = NULL;
     struct cpld_platform_data *pdata = dev_get_platdata(&pdev->dev);
-    sysfs_remove_group(&pdev->dev.kobj, &ag9032v1_cpld_attr_grp);
-    sysfs_remove_group(kobj_board, &ag9032v1_swpld_attr_grp_board);
 
-    if (!pdata) {
-        dev_err(&pdev->dev, "Missing platform data\n");
-    }
-    else {
-        kobject_put(kobj_swpld);
-        kobject_put(kobj_board);
-        kobject_put(kobj_psu);
-        kobject_put(kobj_hot_swap);
-        kobject_put(kobj_controller_interrupt);
-        kobject_put(kobj_BCM54616S);
-        if (pdata[system_cpld].client) {
-            if (!parent) {
-                parent = (pdata[system_cpld].client)->adapter;
-            }
-            i2c_unregister_device(pdata[system_cpld].client);
-        }
-    }
+    sysfs_remove_group(&pdev->dev.kobj, &ag9032v1_cpld_attr_grp);
+    kobject_put(kobj_BCM54616S);
+    kobject_put(kobj_controller_interrupt);
+    kobject_put(kobj_hot_swap);
+    kobject_put(kobj_psu);
+    kobject_put(kobj_board);
+    i2c_unregister_device(pdata[system_cpld].client);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
     return 0;
 #endif
