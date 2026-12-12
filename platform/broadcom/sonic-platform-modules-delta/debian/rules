@@ -5,36 +5,27 @@ export INSTALL_MOD_DIR:=extra
 KVERSION   ?= $(shell uname -r)
 KERNEL_SRC :=  /lib/modules/$(KVERSION)
 MOD_SRC_DIR:= $(shell pwd)
-BUILD_MODULE_DIRS:= ag9032v1
-CLEAN_MODULE_DIRS:= ag9032v1 ag9064 ag5648 et-6248brb ag9032v2a agc032
+PLATFORM_DIR := $(MOD_SRC_DIR)/ag9032v1
+MODULE_DIR := $(PLATFORM_DIR)/modules
 
 %:
 	dh $@
 
 override_dh_auto_build:
-	(for mod in $(BUILD_MODULE_DIRS); do \
-		make -C $(KERNEL_SRC)/build M=$(MOD_SRC_DIR)/$${mod}/modules; \
-		cd $(MOD_SRC_DIR)/$${mod}; \
-		if [ -f sonic_platform_setup.py ]; then \
-			python3 sonic_platform_setup.py bdist_wheel -d $(MOD_SRC_DIR)/$${mod}; \
-			echo "Finished making whl package for $$mod"; \
-		fi; \
-		cd $(MOD_SRC_DIR); \
-	done)
+	$(MAKE) -C $(KERNEL_SRC)/build M=$(MODULE_DIR)
+	cd $(PLATFORM_DIR) && python3 sonic_platform_setup.py bdist_wheel -d .
 
 override_dh_auto_install:
-	(for mod in $(BUILD_MODULE_DIRS); do \
-		dh_installdirs -pplatform-modules-$${mod} \
-			$(KERNEL_SRC)/$(INSTALL_MOD_DIR); \
-		cp $(MOD_SRC_DIR)/$${mod}/modules/*.ko \
-			debian/platform-modules-$${mod}/$(KERNEL_SRC)/$(INSTALL_MOD_DIR); \
-	done)
+	install -d debian/platform-modules-ag9032v1$(KERNEL_SRC)/$(INSTALL_MOD_DIR)
+	install -m 0644 $(MODULE_DIR)/*.ko debian/platform-modules-ag9032v1$(KERNEL_SRC)/$(INSTALL_MOD_DIR)/
+
+override_dh_gencontrol:
+	dh_gencontrol -- -Vsonic:Kernel=linux-image-$(KVERSION)-unsigned
 
 override_dh_usrlocal:
 
 override_dh_clean:
 	dh_clean
-	(for mod in $(CLEAN_MODULE_DIRS); do \
-		make -C $(KERNEL_SRC)/build M=$(MOD_SRC_DIR)/$${mod}/modules clean; \
-		rm -f $(MOD_SRC_DIR)/$${mod}/*.whl; \
-	done)
+	if [ -d $(KERNEL_SRC)/build ]; then $(MAKE) -C $(KERNEL_SRC)/build M=$(MODULE_DIR) clean; fi
+	rm -f $(PLATFORM_DIR)/*.whl
+	rm -rf $(PLATFORM_DIR)/build $(PLATFORM_DIR)/sonic_platform.egg-info
