@@ -1,5 +1,6 @@
 """Run offline AG9032v1 policy and transceiver regressions with python3."""
 
+import json
 import runpy
 import sys
 import types
@@ -64,6 +65,15 @@ class ThermalTests(unittest.TestCase):
         self.run_policy(self.chassis)
         for fan in self.fans:
             fan.set_speed.assert_called_once_with(expected)
+
+    def test_fan_conversion(self):
+        module = ROOT / 'platform/pddf/platform-api-pddf-base/sonic_platform_pddf_base/pddf_fan_conversion.py'
+        converter = runpy.run_path(str(module))['FanConversion']
+        config = json.loads((DEVICE / 'pddf/pd-plugin.json').read_text())['FAN']
+        for key, scale, maximum in [('duty_cycle_to_pwm', 255, 100), ('pwm_to_duty_cycle', 100, 255)]:
+            convert = converter(config[key]).convert
+            for value in range(maximum + 1):
+                self.assertEqual(convert(value), value * scale / maximum)
 
     def test_fractional_boundaries(self):
         info = ThermalInfo()
