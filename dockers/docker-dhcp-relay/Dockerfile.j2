@@ -52,6 +52,10 @@ ARG image_version
 
 {{ rsync_from_builder_stage() }}
 
+# Exercise the installed cfggen against the shipped template before deployment.
+RUN sonic-cfggen -a '{"DEVICE_METADATA":{"localhost":{}},"INTERFACE":{"Ethernet0":{}}}' \
+    -t /usr/share/sonic/templates/docker-dhcp-relay.supervisord.conf.j2 > /dev/null
+
 # Pass the image_version to container
 ENV IMAGE_VERSION=$image_version
 
