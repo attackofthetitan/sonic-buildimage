@@ -6,14 +6,11 @@
 
 set -euo pipefail
 
-readonly INTEGRATION="integration/ag9032v1"
 readonly REFRESH="refresh/ag9032v1"
 readonly BUILD="build/ag9032v1"
-readonly PROMOTE="promote/master"
-readonly MAINTENANCE="maintenance/fork"
-readonly LOCAL_PROFILE="local/ag9032v1-build-profile"
+readonly LOCAL_PROFILE="refs/private/ag9032v1-profile"
 readonly PLATFORM_DIR="device/delta/x86_64-delta_ag9032v1-r0"
-readonly STATE_VERSION=6
+readonly STATE_VERSION=7
 # Exactly the paths the consolidated maintenance commit changes.
 readonly -a MAINTENANCE_FILES=(
     .github/workflows/protect-file.yml
@@ -51,19 +48,18 @@ Usage:
   scripts/fork-refresh-ag9032v1.sh --check [--no-fetch]
   scripts/fork-refresh-ag9032v1.sh --print-promotion [--no-fetch]
 
-The default mode archives the reviewed remote tips, rebases the entire
-integration stack onto upstream/master, prints a range-diff, and creates a
+The default mode reads origin/master, rebases its hardware patches onto upstream/master, prints a range-diff, and creates a
 local build candidate. These operations create/rewrite local candidate commits.
 A completed state whose candidate was already promoted is preserved and moved
 aside automatically.
 --build-worktree PATH detaches the previous build at its current commit and
 checks out the new build on success. Submodules and outputs are left alone.
 --maintenance-source REV pins a reviewed replacement maintenance commit for
-this refresh. The remote maintenance lease still uses the original tip.
+this refresh. The master lease still uses the original tip.
 --pause-after-rebase stops after a clean rebase so reusable commits can be
 added or adapted on refresh/ag9032v1 before --resume.
 --resume finishes after manually resolved conflicts or a pause.
---check replays the stack, maintenance commit, and local profile onto
+--check replays the stack, maintenance commit, and any local profile onto
 upstream/master in a private index and prints a Markdown report. It changes no
 refs, worktree files, or saved state. Exit status 2 means attention is needed.
 --allow-default-password explicitly approves a local profile which embeds a
@@ -225,14 +221,14 @@ read_state() {
     [[ -f "$state_file" ]] || die "no saved refresh state; run prepare mode first"
     state_version=""
     old_integration=""; old_master=""; upstream_sha=""; old_base=""
-    integration_archive=""; master_archive=""; starting_branch=""; phase=""
+    starting_branch=""; phase=""
     old_local_profile_sha=""; local_profile_sha=""; maintenance_sha=""; maintenance_source=""
     allow_default_password=""
     prepared_refresh_sha=""; prepared_build_sha=""
     while IFS='=' read -r key value; do
         case "$key" in
             state_version|old_integration|old_master|upstream_sha|old_base|\
-            integration_archive|master_archive|starting_branch|\
+            starting_branch|\
             old_local_profile_sha|local_profile_sha|maintenance_sha|maintenance_source|\
             allow_default_password|\
             prepared_refresh_sha|prepared_build_sha|phase)
@@ -249,12 +245,10 @@ read_state() {
         die "invalid saved old local-profile SHA"
     [[ "$local_profile_sha" =~ ^[0-9a-f]{40}$ ]] ||
         die "invalid saved local-profile SHA"
-    [[ "$maintenance_sha" == absent || "$maintenance_sha" =~ ^[0-9a-f]{40}$ ]] ||
+    [[ "$maintenance_sha" =~ ^[0-9a-f]{40}$ ]] ||
         die "invalid saved maintenance SHA"
-    [[ "$maintenance_source" == absent || "$maintenance_source" =~ ^[0-9a-f]{40}$ ]] ||
+    [[ "$maintenance_source" =~ ^[0-9a-f]{40}$ ]] ||
         die "invalid saved maintenance source"
-    [[ "$maintenance_source" != absent || "$maintenance_sha" == absent ]] ||
-        die "missing saved maintenance source"
     [[ "$allow_default_password" == 0 || "$allow_default_password" == 1 ]] ||
         die "invalid saved default-password approval"
     case "$phase" in rebase|build|done) ;; *) die "invalid saved phase" ;; esac
@@ -266,8 +260,6 @@ read_state() {
         [[ -z "$prepared_refresh_sha" && -z "$prepared_build_sha" ]] ||
             die "incomplete state must not contain sealed candidate SHAs"
     fi
-    git check-ref-format "refs/heads/$integration_archive" >/dev/null || die "invalid saved archive"
-    git check-ref-format "refs/heads/$master_archive" >/dev/null || die "invalid saved archive"
     git check-ref-format --branch "$starting_branch" >/dev/null || die "invalid saved starting branch"
 }
 
@@ -281,8 +273,6 @@ save_state() {
             printf 'old_master=%s\n' "$old_master"
             printf 'upstream_sha=%s\n' "$upstream_sha"
             printf 'old_base=%s\n' "$old_base"
-            printf 'integration_archive=%s\n' "$integration_archive"
-            printf 'master_archive=%s\n' "$master_archive"
             printf 'starting_branch=%s\n' "$starting_branch"
             printf 'old_local_profile_sha=%s\n' "$old_local_profile_sha"
             printf 'local_profile_sha=%s\n' "$local_profile_sha"
@@ -298,15 +288,15 @@ save_state() {
 }
 
 # A completed state whose refresh candidate is already on the published
-# integration branch has nothing left to promote. Preserve it under another
+# master branch has nothing left to promote. Preserve it under another
 # name instead of asking for a manual move; any other state still blocks.
 rotate_promoted_state() {
     [[ -e "$state_file" ]] || return 0
     local saved_refresh preserved
     saved_refresh="$(state_field prepared_refresh_sha)"
     if [[ "$(state_field phase)" == done && "$saved_refresh" =~ ^[0-9a-f]{40}$ ]] &&
-        git show-ref --verify --quiet "refs/remotes/origin/$INTEGRATION" &&
-        git merge-base --is-ancestor "$saved_refresh" "refs/remotes/origin/$INTEGRATION" 2>/dev/null; then
+        git show-ref --verify --quiet "refs/remotes/origin/master" &&
+        git merge-base --is-ancestor "$saved_refresh" "refs/remotes/origin/master" 2>/dev/null; then
         preserved="$state_file.promoted-$(date -u +%Y%m%dT%H%M%SZ)"
         mv "$state_file" "$preserved"
         printf 'Preserved the promoted refresh state as %s\n' "$preserved"
@@ -315,21 +305,57 @@ rotate_promoted_state() {
     die "saved refresh state is not promoted; resume it or preserve and move it aside before a fresh prepare"
 }
 
-resolve_refs() {
-    need_ref "refs/remotes/origin/$INTEGRATION"
+# The public history ends with one or more maintenance-only commits.
+# Fold only that suffix for replay. The published history stays intact.
+resolve_stack() {
+    local tip path allowed maintenance_count=0
     need_ref refs/remotes/origin/master
     need_ref refs/remotes/upstream/master
-    need_ref "refs/remotes/origin/$LOCAL_PROFILE"
-    old_integration="$(git rev-parse "refs/remotes/origin/$INTEGRATION")"
     old_master="$(git rev-parse refs/remotes/origin/master)"
     upstream_sha="$(git rev-parse refs/remotes/upstream/master)"
-    old_local_profile_sha="$(git rev-parse "refs/remotes/origin/$LOCAL_PROFILE")"
-    local_profile_sha="$old_local_profile_sha"
-    if git show-ref --verify --quiet "refs/remotes/origin/$MAINTENANCE"; then
-        maintenance_sha="$(git rev-parse "refs/remotes/origin/$MAINTENANCE")"
-    else
-        maintenance_sha=absent
+    old_base="$(git merge-base "$old_master" "$upstream_sha")" ||
+        die "master and upstream have no common base"
+    [[ -z "$(git rev-list --min-parents=2 "$old_base..$old_master")" ]] ||
+        die "expected a linear fork history after the upstream base"
+    tip="$old_master"
+    while [[ "$tip" != "$old_base" ]]; do
+        while IFS= read -r path; do
+            for allowed in "${MAINTENANCE_FILES[@]}"; do
+                [[ "$path" != "$allowed" ]] || continue 2
+            done
+            break 2
+        done < <(git diff-tree --no-commit-id --no-renames --name-only -r "$tip")
+        tip="$(git rev-parse "$tip^")"
+        ((maintenance_count+=1))
+    done
+    ((maintenance_count)) || die "master must end with fork maintenance changes"
+    old_integration="$tip"
+    [[ "$(git diff --name-only "$tip" "$old_master" | sort)" == "$(printf '%s\n' "${MAINTENANCE_FILES[@]}" | sort)" ]] ||
+        die "maintenance suffix does not match the expected files"
+    [[ -z "$(git rev-list "$old_base..$tip" -- rules/config "${MAINTENANCE_FILES[@]}")" ]] ||
+        die "keep build settings private and maintenance at the end of master"
+    maintenance_sha="$old_master"
+    if ((maintenance_count > 1)); then
+        maintenance_sha="$(
+            export GIT_AUTHOR_NAME="$(git show -s --format=%an "$old_master")"
+            export GIT_AUTHOR_EMAIL="$(git show -s --format=%ae "$old_master")"
+            export GIT_AUTHOR_DATE="$(git show -s --format=%aI "$old_master")"
+            export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+            export GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
+            git commit-tree "$old_master^{tree}" -p "$tip" -m 'Maintain the AG9032v1 fork and build workflow'
+        )"
     fi
+}
+
+resolve_refs() {
+    resolve_stack
+    if [[ -n "$local_profile" ]]; then
+        local_profile_sha="$(git rev-parse --verify --end-of-options "$local_profile^{commit}")"
+    else
+        need_ref "$LOCAL_PROFILE"
+        local_profile_sha="$(git rev-parse "$LOCAL_PROFILE")"
+    fi
+    old_local_profile_sha="$(git rev-parse --verify -q "$LOCAL_PROFILE" || printf '%040d' 0)"
     if [[ -n "$maintenance_source" ]]; then
         maintenance_source="$(git rev-parse --verify --end-of-options "$maintenance_source^{commit}")" ||
             die "invalid replacement maintenance commit"
@@ -340,37 +366,22 @@ resolve_refs() {
     else
         maintenance_source="$maintenance_sha"
     fi
-    old_base="$(git merge-base "$old_integration" "$upstream_sha")"
-    [[ -n "$old_base" ]] || die "integration has no upstream merge base"
-    ! git rev-list --min-parents=2 "$old_base..$old_integration" | grep -q . ||
-        die "$INTEGRATION is not a linear stack"
-    if [[ "$maintenance_sha" != absent ]]; then
-        [[ "$(git rev-list --parents -n1 "$maintenance_sha" | awk '{print NF - 1}')" == 1 ]] ||
-            die "$MAINTENANCE must be one non-merge commit"
-    fi
 }
 
 validate_reviewed_inputs() {
-    need_ref "refs/remotes/origin/$LOCAL_PROFILE"
-    [[ "$(git rev-parse "refs/remotes/origin/$LOCAL_PROFILE")" == "$old_local_profile_sha" ]] ||
-        die "origin/$LOCAL_PROFILE moved; start a new refresh"
-    git cat-file -e "$local_profile_sha^{commit}" ||
-        die "saved local-profile commit is missing"
+    [[ "$(git rev-parse refs/remotes/origin/master)" == "$old_master" ]] ||
+        die "origin/master moved; start a new refresh"
+    [[ "$(git rev-parse --verify -q "$LOCAL_PROFILE" || printf '%040d' 0)" == "$old_local_profile_sha" ]] ||
+        die "private profile moved; start a new refresh"
+    git cat-file -e "$maintenance_source^{commit}" || die "saved maintenance commit is missing"
+    git cat-file -e "$local_profile_sha^{commit}" || die "saved profile is missing"
     validate_profile_source "$local_profile_sha"
-    if [[ "$maintenance_sha" == absent ]]; then
-        ! git show-ref --verify --quiet "refs/remotes/origin/$MAINTENANCE" ||
-            die "origin/$MAINTENANCE appeared; start a new refresh"
-    else
-        need_ref "refs/remotes/origin/$MAINTENANCE"
-        [[ "$(git rev-parse "refs/remotes/origin/$MAINTENANCE")" == "$maintenance_sha" ]] ||
-            die "origin/$MAINTENANCE moved; start a new refresh"
-    fi
 }
 
 resolve_local_profile() {
     local cli_sha
     if [[ -n "$local_profile" ]]; then
-        cli_sha="$(git rev-parse --verify "$local_profile^{commit}")" ||
+        cli_sha="$(git rev-parse --verify --end-of-options "$local_profile^{commit}")" ||
             die "invalid local-profile revision: $local_profile"
         if [[ "$mode" == prepare ]]; then
             local_profile_sha="$cli_sha"
@@ -433,7 +444,7 @@ Abort with:
   git rebase --abort
   git switch $starting_branch
 
-Rollback refs: $integration_archive and $master_archive
+Published rollback point: $old_master
 EOF
 }
 
@@ -464,6 +475,8 @@ validate_refresh() {
         die "$REFRESH is not based on the recorded upstream SHA"
     ! git rev-list --min-parents=2 "$upstream_sha..refs/heads/$REFRESH" | grep -q . ||
         die "$REFRESH contains merge commits"
+    [[ -z "$(git rev-list "$upstream_sha..refs/heads/$REFRESH" -- rules/config "${MAINTENANCE_FILES[@]}")" ]] ||
+        die "private settings or maintenance files in the hardware stack"
 }
 
 validate_runtime_target() {
@@ -527,56 +540,6 @@ validate_prepared_tips() {
         die "$BUILD moved after preparation; rebuild and repeat hardware testing"
 }
 
-validate_archives() {
-    need_ref "refs/heads/$integration_archive"
-    need_ref "refs/heads/$master_archive"
-    [[ "$(git rev-parse "refs/heads/$integration_archive")" == "$old_integration" ]] ||
-        die "$integration_archive no longer points to the reviewed integration tip"
-    [[ "$(git rev-parse "refs/heads/$master_archive")" == "$old_master" ]] ||
-        die "$master_archive no longer points to the reviewed master tip"
-    ! git show-ref --verify --quiet "refs/remotes/origin/$integration_archive" ||
-        die "origin/$integration_archive already exists; archive refs are immutable"
-    ! git show-ref --verify --quiet "refs/remotes/origin/$master_archive" ||
-        die "origin/$master_archive already exists; archive refs are immutable"
-}
-
-validate_committed_maintenance() {
-    local path worktree_blob promoted_blob
-    for path in "${MAINTENANCE_FILES[@]}"; do
-        [[ -f "$path" ]] || die "worktree is missing maintenance file: $path"
-        worktree_blob="$(git hash-object "$path")"
-        promoted_blob="$(git rev-parse "refs/heads/$PROMOTE:$path")" ||
-            die "$PROMOTE is missing maintenance file: $path"
-        [[ "$worktree_blob" == "$promoted_blob" ]] ||
-            die "worktree $path differs from the reviewed $PROMOTE version"
-    done
-}
-
-# Reuse an unpublished archive pair for the same tips (left by an aborted
-# prepare) instead of accumulating identical rollback refs.
-create_archives() {
-    local ref stamp
-    while IFS= read -r ref; do
-        [[ "$ref" == archive/ag9032v1-integration-* ]] || continue
-        stamp="${ref#archive/ag9032v1-integration-}"
-        if [[ "$(git rev-parse -q --verify "refs/heads/archive/master-$stamp" || true)" == "$old_master" ]] &&
-            ! git show-ref --verify --quiet "refs/remotes/origin/$ref" &&
-            ! git show-ref --verify --quiet "refs/remotes/origin/archive/master-$stamp"; then
-            integration_archive="$ref"
-            master_archive="archive/master-$stamp"
-            printf 'Reusing unpublished rollback refs %s and %s\n' \
-                "$integration_archive" "$master_archive"
-            return 0
-        fi
-    done < <(git for-each-ref --points-at "$old_integration" \
-        --format='%(refname:short)' refs/heads/archive/)
-    stamp="$(date -u +%Y%m%dT%H%M%SZ)-${old_integration:0:8}"
-    integration_archive="archive/ag9032v1-integration-$stamp"
-    master_archive="archive/master-$stamp"
-    git branch "$integration_archive" "$old_integration"
-    git branch "$master_archive" "$old_master"
-}
-
 return_to_starting_branch() {
     [[ "$(git symbolic-ref --quiet --short HEAD || true)" != "$starting_branch" ]] ||
         return 0
@@ -592,13 +555,7 @@ print_next_steps() {
     printf '  git switch %s\n' "$BUILD"
     printf '  make init\n'
     printf '  bash %q\n\n' "$root/scripts/build-ag9032v1.sh"
-    printf 'After hardware verification, create the promotion candidate here:\n'
-    printf '  git switch -C %s %s\n' "$PROMOTE" "$prepared_refresh_sha"
-    if [[ "$maintenance_source" != absent ]]; then
-        printf '  git cherry-pick %s\n' "$maintenance_source"
-    else
-        printf '  # commit the consolidated maintenance change\n'
-    fi
+    printf 'After hardware verification, return here and run:\n'
     printf '  bash scripts/fork-refresh-ag9032v1.sh --print-promotion\n'
 }
 
@@ -642,7 +599,7 @@ prepare() {
     starting_branch="$(git symbolic-ref --quiet --short HEAD)" ||
         die "prepare mode requires a checked-out branch"
     case "$starting_branch" in
-        "$REFRESH"|"$BUILD"|"$PROMOTE")
+        "$REFRESH"|"$BUILD")
             die "run prepare from master or another stable branch containing this helper"
             ;;
     esac
@@ -657,7 +614,8 @@ prepare() {
         git -C "$build_worktree" switch --no-overwrite-ignore --no-recurse-submodules --detach
     fi
     ensure_branches_free "$REFRESH" "$BUILD"
-    create_archives
+    git update-ref refs/private/refresh-maintenance "$maintenance_source"
+    git update-ref refs/private/refresh-profile "$local_profile_sha"
     phase=rebase
     save_state
     git switch -C "$REFRESH" "$old_integration"
@@ -754,7 +712,7 @@ replay_paths_cell() {
 # ID survives, since prepare and promotion require an unchanged patch ID.
 replay_extra() {
     local label="$1" key="$2" ref="$3" stack_tip="$4" sha
-    if ! git show-ref --verify --quiet "$ref"; then
+    if ! git rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
         printf -- '- %s: `%s` not found\n' "$label" "${ref#refs/remotes/}"
         return 0
     fi
@@ -789,14 +747,7 @@ replay_extra() {
 check_replay() {
     local commit stack_tip platform_asic validator_output
     local -a commits=() conflicts=() dropped=()
-    need_ref "refs/remotes/origin/$INTEGRATION"
-    need_ref refs/remotes/upstream/master
-    old_integration="$(git rev-parse "refs/remotes/origin/$INTEGRATION")"
-    upstream_sha="$(git rev-parse refs/remotes/upstream/master)"
-    old_base="$(git merge-base "$old_integration" "$upstream_sha")" ||
-        die "integration has no upstream merge base"
-    ! git rev-list --min-parents=2 "$old_base..$old_integration" | grep -q . ||
-        die "$INTEGRATION is not a linear stack"
+    resolve_stack
     mapfile -t commits < <(git rev-list --reverse "$old_base..$old_integration")
 
     replay_index="$(mktemp -t ag9032v1-replay.XXXXXXXX)"
@@ -807,7 +758,7 @@ check_replay() {
 
     printf '### Replay onto upstream `%s`\n\n' "${upstream_sha:0:12}"
     printf '%d commits from `%s` above merge base `%s`.\n\n' \
-        "${#commits[@]}" "$INTEGRATION" "${old_base:0:12}"
+        "${#commits[@]}" "master" "${old_base:0:12}"
     printf '| Result | Commit | Subject | Conflicting paths |\n'
     printf '| --- | --- | --- | --- |\n'
     for commit in "${commits[@]}"; do
@@ -821,8 +772,8 @@ check_replay() {
     done
     stack_tip="$replay_tip"
     printf '\n'
-    replay_extra "Maintenance commit" maintenance "refs/remotes/origin/$MAINTENANCE" "$stack_tip"
-    replay_extra "Local profile" profile "refs/remotes/origin/$LOCAL_PROFILE" "$stack_tip"
+    replay_extra "Maintenance commit" maintenance "$maintenance_sha" "$stack_tip"
+    replay_extra "Local profile" profile "$LOCAL_PROFILE" "$stack_tip"
 
     platform_asic="$(git show "$stack_tip:$PLATFORM_DIR/platform_asic" 2>/dev/null || true)"
     if [[ "$platform_asic" == broadcom-legacy-th ]]; then
@@ -867,74 +818,36 @@ print_promotion() {
     validate_reviewed_inputs
     [[ "$phase" == done ]] || die "refresh/build preparation is incomplete (phase: $phase)"
 
-    validate_committed_maintenance
     validate_prepared_tips
     validate_refresh
     validate_runtime_target
     validate_breakout_metadata
     validate_build
-    need_ref "refs/heads/$PROMOTE"
-    validate_archives
-    [[ "$(git rev-parse "refs/remotes/origin/$INTEGRATION")" == "$old_integration" ]] ||
-        die "origin/$INTEGRATION moved; start a new refresh"
-    [[ "$(git rev-parse refs/remotes/origin/master)" == "$old_master" ]] ||
-        die "origin/master moved; start a new refresh"
 
-    local refresh_sha promote_sha path maintenance_path allowed
-    local promoted_patch maintenance_patch
-    local -a changed=()
-    refresh_sha="$prepared_refresh_sha"
-    promote_sha="$(git rev-parse "refs/heads/$PROMOTE")"
-    git merge-base --is-ancestor "$refresh_sha" "$promote_sha" ||
-        die "$PROMOTE is not based on $REFRESH"
-    [[ "$(git rev-list --count "$refresh_sha..$promote_sha")" == 1 ]] ||
-        die "$PROMOTE must add exactly one consolidated maintenance commit"
-    ! git rev-list --min-parents=2 "$refresh_sha..$promote_sha" | grep -q . ||
-        die "$PROMOTE maintenance commit must not be a merge commit"
-
-    mapfile -t changed < <(git diff --name-only "$refresh_sha..$promote_sha")
-    for path in "${changed[@]}"; do
-        allowed=0
-        for maintenance_path in "${MAINTENANCE_FILES[@]}"; do
-            [[ "$path" != "$maintenance_path" ]] || allowed=1
-        done
-        ((allowed)) || die "unexpected integration/master delta: $path"
+    # Construct the public tip from the sealed patch stack in a private index.
+    # Neither the build tree nor an unreviewed working tree is a source.
+    local promote_sha path tag
+    replay_index="$(mktemp -t ag9032v1-promote.XXXXXXXX)"
+    trap 'rm -f "$replay_index"' EXIT
+    replay_tip="$prepared_refresh_sha"
+    replay_commit "$maintenance_source"
+    [[ "$replay_result" == ok ]] || die "maintenance replay: $replay_result; review --maintenance-source"
+    [[ "$(git diff --name-only "$prepared_refresh_sha" "$replay_tip" | sort)" == "$(printf '%s\n' "${MAINTENANCE_FILES[@]}" | sort)" ]] ||
+        die "unexpected maintenance delta"
+    [[ "$(range_patch_id "$prepared_refresh_sha" "$replay_tip")" == "$(commit_patch_id "$maintenance_source")" ]] ||
+        die "maintenance patch changed during replay"
+    for path in "${MAINTENANCE_FILES[@]}"; do
+        [[ -f "$path" && "$(git hash-object "$path")" == "$(git rev-parse "$replay_tip:$path")" ]] ||
+            die "worktree $path differs from the reviewed maintenance change"
     done
-    for maintenance_path in "${MAINTENANCE_FILES[@]}"; do
-        printf '%s\n' "${changed[@]}" | grep -Fqx -- "$maintenance_path" ||
-            die "$PROMOTE maintenance commit is missing: $maintenance_path"
-    done
-
-    if [[ "$maintenance_source" != absent ]]; then
-        promoted_patch="$(commit_patch_id "$promote_sha")" ||
-            die "$PROMOTE maintenance commit has no stable patch ID"
-        maintenance_patch="$(commit_patch_id "$maintenance_source")" ||
-            die "$MAINTENANCE has no stable patch ID"
-        [[ "$promoted_patch" == "$maintenance_patch" ]] ||
-            die "$PROMOTE maintenance commit is not patch-equivalent to the pinned maintenance source"
-    fi
-
-    printf '\nNo push was performed. After final sign-off, run exactly:\n\n'
-    printf 'git push --atomic \\\n'
-    printf '  --force-with-lease=refs/heads/%s:%s \\\n' "$INTEGRATION" "$old_integration"
-    printf '  --force-with-lease=refs/heads/master:%s \\\n' "$old_master"
-    printf '  --force-with-lease=refs/heads/%s:%s \\\n' \
-        "$LOCAL_PROFILE" "$old_local_profile_sha"
-    if [[ "$maintenance_sha" != absent ]]; then
-        printf '  --force-with-lease=refs/heads/%s:%s \\\n' \
-            "$MAINTENANCE" "$maintenance_sha"
-    else
-        printf '  --force-with-lease=refs/heads/%s: \\\n' "$MAINTENANCE"
-    fi
-    printf '  --force-with-lease=refs/heads/%s: \\\n' "$integration_archive"
-    printf '  --force-with-lease=refs/heads/%s: \\\n' "$master_archive"
-    printf '  origin \\\n'
-    printf '  %s:refs/heads/%s \\\n' "$prepared_refresh_sha" "$INTEGRATION"
-    printf '  %s:refs/heads/master \\\n' "$promote_sha"
-    printf '  %s:refs/heads/%s \\\n' "$promote_sha" "$MAINTENANCE"
-    printf '  %s:refs/heads/%s \\\n' "$local_profile_sha" "$LOCAL_PROFILE"
-    printf '  %s:refs/heads/%s \\\n' "$old_integration" "$integration_archive"
-    printf '  %s:refs/heads/%s\n' "$old_master" "$master_archive"
+    promote_sha="$(git log -1 --format=%B "$maintenance_source" |
+        git commit-tree "$replay_tip^{tree}" -p "$prepared_refresh_sha")"
+    git update-ref refs/private/promotion "$promote_sha"
+    tag="before-$(date -u +%Y-%m-%d)-${old_master:0:9}"
+    printf '\nReview with git diff %s %s\n' "$prepared_refresh_sha" "$promote_sha"
+    printf 'No push was performed. After final sign-off, run exactly:\n\n'
+    printf 'git push --atomic --force-with-lease=refs/heads/master:%s --force-with-lease=refs/tags/%s: origin %s:refs/heads/master %s:refs/tags/%s\n' \
+        "$old_master" "$tag" "$promote_sha" "$old_master" "$tag"
     printf '\nExplicit leases make the command fail if a reviewed remote tip moved.\n'
 }
 
